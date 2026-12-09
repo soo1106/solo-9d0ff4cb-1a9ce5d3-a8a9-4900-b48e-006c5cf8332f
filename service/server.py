@@ -12,6 +12,8 @@ C++ 求解库 libsandbox.so（同一套核心数值与校验逻辑）。
     GET  /           接口说明
     GET  /example    官方算例请求 JSON
     POST /solve      试算（也兼容 /api/solve、/api/v1/solve 等任意 POST 路径）
+    POST /recharge   补水去向（逐墙面格：补水量、两井分配量与经另一井回流部分；
+                     请求体与 /solve 同格式，可带 wall/walls/cells 选择）
 请求/响应 schema 见 README.md 与 examples/example_request.json。
 """
 from __future__ import annotations
@@ -68,6 +70,12 @@ class SandboxLib:
                     ctypes.POINTER(ctypes.c_void_p),
                 ]
                 lib.sb_solve_json.restype = ctypes.c_int
+                lib.sb_recharge_json.argtypes = [
+                    ctypes.c_char_p,
+                    ctypes.c_size_t,
+                    ctypes.POINTER(ctypes.c_void_p),
+                ]
+                lib.sb_recharge_json.restype = ctypes.c_int
                 lib.sb_free_string.argtypes = [ctypes.c_void_p]
                 lib.sb_free_string.restype = None
                 lib.sb_version.argtypes = []
@@ -96,8 +104,7 @@ class SandboxLib:
     def loaded(self) -> bool:
         return self._lib is not None
 
-    def solve_json(self, body: bytes) -> tuple[int, bytes]:
-        """返回 (C 状态码, 响应 JSON 字节)。C 状态：0 成功 / 1 校验错误 / 2 内部错误。"""
+    def _call_json(self, fn_name: str, body: bytes) -> tuple[int, bytes]:
         if self._lib is None:
             return 2, json.dumps(
                 {
@@ -111,7 +118,7 @@ class SandboxLib:
         out_ptr = ctypes.c_void_p()
         # ctypes 调用本身会释放 GIL；加锁仅为保护对同一库的调用约定（库内无可变全局）
         with self._lock:
-            status = self._lib.sb_solve_json(body, len(body), ctypes.byref(out_ptr))
+            status = getattr(self._lib, fn_name)(body, len(body), ctypes.byref(out_ptr))
             try:
                 if not out_ptr.value:
                     return 2, json.dumps(
@@ -124,6 +131,14 @@ class SandboxLib:
                 self._lib.sb_free_string(ctypes.c_void_p(out_ptr.value))
         return int(status), data
 
+    def solve_json(self, body: bytes) -> tuple[int, bytes]:
+        """返回 (C 状态码, 响应 JSON 字节)。C 状态：0 成功 / 1 校验错误 / 2 内部错误。"""
+        return self._call_json("sb_solve_json", body)
+
+    def recharge_json(self, body: bytes) -> tuple[int, bytes]:
+        """补水去向 API，状态码约定同 solve_json。"""
+        return self._call_json("sb_recharge_json", body)
+
 
 LIB = SandboxLib()
 
@@ -134,6 +149,9 @@ USAGE: dict[str, Any] = {
     "返回各井水头、实抽量与西/东/南/北四壁补水量，进出总量差≤1e-4。",
     "endpoints": {
         "POST /solve": "提交试算请求（兼容 /api/solve、/api/v1/solve 等任意 POST 路径）",
+        "POST /recharge": "补水去向：与 /solve 同请求格式，逐墙面格返回补水量、两井分配量"
+        "及经另一口井回流的部分；可带 wall/walls（0..3 或 west/east/south/north）"
+        "与 cells（沿墙格号）选择，缺省返回四壁所有格",
         "GET /healthz": "健康检查",
         "GET /example": "获取官方算例请求 JSON",
     },
@@ -220,6 +238,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:  # noqa: N802
         path = self.path.split("?", 1)[0].rstrip("/")
+        # /recharge（含任意前缀别名）走补水去向；其余 POST 路径按试算 /solve 处理
+        is_recharge = path.endswith("/recharge") or path == "/recharge"
         # 任何 POST 路径都按试算请求处理，方便试验台按任意约定路径调用
         length = int(self.headers.get("Content-Length") or 0)
         if length <= 0:
@@ -236,7 +256,10 @@ class Handler(BaseHTTPRequestHandler):
             self._send_json(400, {"ok": False, "error": f"读取请求体失败: {exc}"})
             return
 
-        status_code, data = LIB.solve_json(body)
+        if is_recharge:
+            status_code, data = LIB.recharge_json(body)
+        else:
+            status_code, data = LIB.solve_json(body)
         http_status = {0: 200, 1: 400, 2: 500}.get(status_code, 500)
         self._send_json(http_status, data)
 

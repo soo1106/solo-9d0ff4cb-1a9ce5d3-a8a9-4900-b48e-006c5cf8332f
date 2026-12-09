@@ -28,12 +28,14 @@ def check(cond: bool, msg: str) -> None:
         FAILURES.append(msg)
 
 
-def run_cli(body: str | bytes | None = None, file: Path | None = None) -> tuple[int, dict | None, str]:
+def run_cli(body: str | bytes | None = None, file: Path | None = None,
+            recharge: bool = False) -> tuple[int, dict | None, str]:
+    args = [str(CLI)] + (["--recharge"] if recharge else [])
     if file is not None:
-        p = subprocess.run([str(CLI), str(file)], capture_output=True, text=True, timeout=60)
+        p = subprocess.run(args + [str(file)], capture_output=True, text=True, timeout=120)
     else:
         data = body if isinstance(body, str) else body.decode()
-        p = subprocess.run([str(CLI)], input=data, capture_output=True, text=True, timeout=60)
+        p = subprocess.run(args, input=data, capture_output=True, text=True, timeout=120)
     try:
         parsed = json.loads(p.stdout)
     except json.JSONDecodeError:
@@ -121,6 +123,102 @@ def test_cli() -> None:
               f"CLI error {label}: rc={rc} code={d.get('error_code') if d else None}")
     rc, d, _ = run_cli("not-json-at-all")
     check(rc == 2 and d and d.get("error_code") == "INVALID_JSON", "CLI invalid JSON rejected")
+
+
+def check_recharge_payload(label: str, d: dict, n: int = 128) -> None:
+    check(d.get("ok") is True and d.get("schema") == "sandbox-recharge/v1",
+          f"{label}: recharge ok + schema")
+    groups = d.get("groups") or d.get("results")
+    check(isinstance(groups, list) and len(groups) >= 1, f"{label}: groups present")
+    if not groups:
+        return
+    g = groups[0]
+    cells = g.get("cells")
+    check(isinstance(cells, list) and len(cells) == 4 * n,
+          f"{label}: 4N={4 * n} wall segments, got {len(cells) if cells else 0}")
+    if not cells:
+        return
+    # 逐格守恒：两井分配量之和 == 补水量（绝对误差 <=1e-6）
+    max_split = 0.0
+    sum_to = [0.0, 0.0]
+    sum_via = [0.0, 0.0]
+    west_via1 = 0.0
+    for c in cells:
+        rec = c["recharge"]
+        to = c["to_well"]
+        via = c["via_other"]
+        max_split = max(max_split, abs(rec - sum(to)))
+        sum_to[0] += to[0]
+        sum_to[1] += to[1]
+        sum_via[0] += via[0]
+        sum_via[1] += via[1]
+        check(via[0] >= -1e-12 and via[1] >= -1e-12, f"{label}: via non-negative")
+        check(via[0] <= to[0] + 1e-12 and via[1] <= to[1] + 1e-12,
+              f"{label}: via not exceed pumped")
+        if c["wall"] == 0:
+            west_via1 += via[1]
+    check(max_split <= 1e-6, f"{label}: per-cell split err {max_split:.2e} <= 1e-6")
+    # 四壁汇总复原各井实抽量
+    flows = g["actual_flows"]
+    check(abs(sum_to[0] - flows[0]) <= 1e-6 and abs(sum_to[1] - flows[1]) <= 1e-6,
+          f"{label}: four-wall totals match actual flows {flows}")
+    return west_via1
+
+
+def test_recharge_cli() -> None:
+    print("\n== CLI / C++ JSON ABI: recharge ==")
+    if not CLI.exists():
+        check(False, f"CLI built at {CLI} (run make)")
+        return
+    rc, d, err = run_cli(file=ROOT / "examples" / "example_request.json", recharge=True)
+    check(rc == 0, f"recharge example CLI exit 0 (rc={rc}, {err[:200]})")
+    if d:
+        west_via1 = check_recharge_payload("CLI/recharge", d, n=128)
+        check(west_via1 is not None and 0.275 - 1e-9 <= west_via1 <= 0.283 + 1e-9,
+              f"CLI/recharge: west via-well1 {west_via1:.6f} in [0.275,0.283]")
+
+    # 指定墙面 + 沿墙格号
+    sel = json.dumps({
+        "n": 64, "wells": [[0.3, 0.5], [0.7, 0.5]],
+        "groups": [{"target": [2, 2], "stop_head": [0, 0]}],
+        "walls": ["west"], "cells": [0, 1, 5],
+    })
+    rc, d, _ = run_cli(sel, recharge=True)
+    check(rc == 0 and d and d.get("ok"), "recharge wall+cells selection accepted")
+    if d:
+        cells = d["groups"][0]["cells"]
+        check(len(cells) == 3 and all(c["wall_name"] == "west" for c in cells),
+              "selection returns 3 west-wall cells")
+        # 两井都足额抽 -> via 全 0
+        check(all(abs(v) < 1e-9 for c in cells for v in c["via_other"]),
+              "both-pump via is zero")
+
+    # 两井实抽量均为零 -> 各项返回零
+    zero = json.dumps({
+        "n": 64, "wells": [[0.3, 0.5], [0.7, 0.5]],
+        "groups": [{"target": [0, 0], "stop_head": [0, 0]}],
+    })
+    rc, d, _ = run_cli(zero, recharge=True)
+    if d:
+        g = d["groups"][0]
+        check(g.get("all_zero") is True, "zero-flow all_zero flag")
+        check(all(abs(c["recharge"]) == 0 and all(abs(v) == 0 for v in c["to_well"])
+                  and all(abs(v) == 0 for v in c["via_other"])
+                  for c in g["cells"]), "zero-flow all per-cell values zero")
+
+    # 越界格号整单拒绝
+    bad = json.dumps({
+        "n": 64, "wells": [[0.3, 0.5], [0.7, 0.5]],
+        "groups": [{"target": [2, 2], "stop_head": [0, 0]}], "cells": [64],
+    })
+    rc, d, _ = run_cli(bad, recharge=True)
+    check(rc == 2 and d and d.get("error_code") == "INVALID_SELECTION",
+          f"recharge out-of-range cell rejected (got {d and d.get('error_code')})")
+
+    # /solve 同格式的别名请求也能被 recharge 接受
+    rc, d, _ = run_cli(file=ROOT / "examples" / "multi_groups.json", recharge=True)
+    check(rc == 0 and d and d.get("ok") and len(d["groups"]) == 4,
+          "recharge accepts multi_groups alias schema")
 
 
 def free_port() -> int:
@@ -213,6 +311,39 @@ def test_http() -> None:
 
         status, _, _ = http_request(port, "GET", "/unknown-path")
         check(status == 404, "unknown GET -> 404")
+
+        # ---- 补水去向 /recharge ----
+        body = (ROOT / "examples" / "example_request.json").read_bytes()
+        status, d, _ = http_request(port, "POST", "/recharge", body)
+        check(status == 200, f"POST /recharge official -> HTTP {status}")
+        if d:
+            west_via1 = check_recharge_payload("HTTP /recharge", d, n=128)
+            check(west_via1 is not None and 0.275 - 1e-9 <= west_via1 <= 0.283 + 1e-9,
+                  f"HTTP /recharge west via-well1 {west_via1:.6f} in [0.275,0.283]")
+
+        # 别名路径
+        status, d, _ = http_request(port, "POST", "/api/v1/recharge", body)
+        check(status == 200 and d and d.get("schema") == "sandbox-recharge/v1",
+              "POST /api/v1/recharge alias path")
+
+        # 墙面/格号选择
+        sel = json.dumps({
+            "n": 64, "wells": [[0.3, 0.5], [0.7, 0.5]],
+            "groups": [{"target": [2, 2], "stop_head": [0, 0]}],
+            "walls": [0], "cells": [0, 1, 2],
+        }).encode()
+        status, d, _ = http_request(port, "POST", "/recharge", sel)
+        check(status == 200 and d and len(d["groups"][0]["cells"]) == 3,
+              "HTTP recharge wall/cells selection")
+
+        # 校验错误 -> 400
+        bad = json.dumps({
+            "n": 64, "wells": [[0.3, 0.5], [0.7, 0.5]],
+            "groups": [{"target": [2, 2], "stop_head": [0, 0]}], "cells": [99],
+        }).encode()
+        status, d, _ = http_request(port, "POST", "/recharge", bad)
+        check(status == 400 and d and d.get("error_code") == "INVALID_SELECTION",
+              f"HTTP recharge invalid selection -> 400 (got {status})")
     finally:
         proc.terminate()
         try:
@@ -224,6 +355,7 @@ def test_http() -> None:
 
 def main() -> int:
     test_cli()
+    test_recharge_cli()
     test_http()
     print("\n" + "=" * 60)
     if FAILURES:

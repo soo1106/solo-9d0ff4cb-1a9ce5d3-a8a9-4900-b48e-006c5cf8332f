@@ -22,6 +22,15 @@ extern "C" {
  * 无论何种返回值，只要 out_json 被写入就需要 sb_free_string。
  */
 int sb_solve_json(const char *request_json, size_t request_len, char **out_json);
+
+/*
+ * 补水去向 JSON 接口：请求与 sb_solve_json 同格式，另可带
+ * "wall"/"walls"（0..3 或 west/east/south/north）与 "cells"（沿墙格号数组）
+ * 选择查询范围；缺省返回四壁所有格（角格两墙各计一次）。
+ * 返回值与释放约定同 sb_solve_json。
+ */
+int sb_recharge_json(const char *request_json, size_t request_len, char **out_json);
+
 void sb_free_string(char *p);
 const char *sb_version(void);
 

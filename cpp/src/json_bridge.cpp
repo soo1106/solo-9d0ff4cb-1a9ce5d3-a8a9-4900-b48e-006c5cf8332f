@@ -296,7 +296,214 @@ std::string success_body(const Request &req, const Result &res) {
   return b;
 }
 
+// 墙面名称（西/东/南/北）
+const char *wall_name(int w) {
+  static const char *names[4] = {"west", "east", "south", "north"};
+  return names[w];
+}
+
+// 解析补水去向查询选择。缺省/true => 四壁全取；可指定 wall/walls 与 cells。
+bool parse_selection(const jsonmin::Value *r, RechargeSelection &sel,
+                     ErrorCode &ec, std::string &message) {
+  sel = RechargeSelection{};
+  const jsonmin::Value *all_v =
+      find_key(r, {"all_walls", "all", "walls_all", "every_wall"});
+  bool explicit_wall = false;
+  if (all_v && (all_v->type == jsonmin::Value::Bool && !all_v->boolean)) {
+    // all_walls=false 时若未指定墙面，则默认不启用任何墙（仍以显式 walls 为准）
+    sel.all_walls = false;
+    sel.wall_enabled = {false, false, false, false};
+  }
+
+  auto wall_index = [](const std::string &s) -> int {
+    if (s == "west" || s == "W" || s == "0") return 0;
+    if (s == "east" || s == "E" || s == "1") return 1;
+    if (s == "south" || s == "S" || s == "2") return 2;
+    if (s == "north" || s == "N" || s == "3") return 3;
+    return -1;
+  };
+
+  const jsonmin::Value *walls_v = find_key(r, {"walls", "wall", "wall_ids", "sides", "side"});
+  if (walls_v) {
+    std::array<bool, kWallCount> enabled{false, false, false, false};
+    bool any = false;
+    auto enable_one = [&](const jsonmin::Value *vv) -> bool {
+      double num = 0.0;
+      if (as_number(vv, num)) {
+        const int idx = static_cast<int>(std::llround(num));
+        if (idx < 0 || idx >= kWallCount) return false;
+        enabled[idx] = true;
+        any = true;
+        return true;
+      }
+      if (vv->type == jsonmin::Value::String) {
+        const int idx = wall_index(vv->string);
+        if (idx < 0) return false;
+        enabled[idx] = true;
+        any = true;
+        return true;
+      }
+      return false;
+    };
+    bool ok = true;
+    if (walls_v->type == jsonmin::Value::Array) {
+      for (const auto &vv : walls_v->array) ok = enable_one(&vv) && ok;
+    } else {
+      ok = enable_one(walls_v);
+    }
+    if (!ok) {
+      ec = ErrorCode::InvalidSelection;
+      message = "墙面标识非法：支持 0..3 或 west/east/south/north";
+      return false;
+    }
+    if (any) {
+      sel.wall_enabled = enabled;
+      sel.all_walls = false;
+      explicit_wall = true;
+    }
+  }
+  (void)explicit_wall;
+
+  const jsonmin::Value *cells_v =
+      find_key(r, {"cells", "cell", "cell_indices", "indices", "positions", "indexes"});
+  if (cells_v) {
+    if (cells_v->type != jsonmin::Value::Array) {
+      ec = ErrorCode::InvalidSelection;
+      message = "cells 必须是沿墙格号数组（0..N-1）";
+      return false;
+    }
+    for (const auto &vv : cells_v->array) {
+      double num = 0.0;
+      if (!as_number(&vv, num)) {
+        ec = ErrorCode::InvalidSelection;
+        message = "cells 中存在非数值格号";
+        return false;
+      }
+      sel.cells.push_back(static_cast<int>(std::llround(num)));
+    }
+  }
+  return true;
+}
+
+std::string recharge_body(const Request &req, const RechargeSelection &sel,
+                          const RechargeResult &res) {
+  std::string b;
+  b += "{\"ok\":true,\"status\":\"ok\",\"service\":\"sandbox-trial-api\","
+       "\"schema\":\"sandbox-recharge/v1\",";
+  b += "\"n\":" + std::to_string(res.n) + ",\"cells_per_side\":" + std::to_string(res.n) +
+       ",\"dx\":" + jnum(res.dx) + ",";
+  b += "\"walls_order\":[\"west(x=0)\",\"east(x=1)\",\"south(y=0)\",\"north(y=1)\"],";
+  b += "\"selection\":{\"all_walls\":";
+  b += sel.all_walls ? "true" : "false";
+  b += ",\"walls\":[";
+  for (int w = 0; w < kWallCount; ++w) {
+    if (w) b += ",";
+    b += sel.wall_enabled[w] ? "true" : "false";
+  }
+  b += "],\"cells\":[";
+  for (size_t i = 0; i < sel.cells.size(); ++i) {
+    if (i) b += ",";
+    b += std::to_string(sel.cells[i]);
+  }
+  b += "]},";
+
+  auto cell_json = [&](const RechargeCell &c) -> std::string {
+    std::string s;
+    s += "{\"wall\":" + std::to_string(c.wall) + ",\"wall_name\":" + jstr(wall_name(c.wall)) +
+         ",\"cell\":" + std::to_string(c.cell) +
+         ",\"i\":" + std::to_string(c.i) + ",\"j\":" + std::to_string(c.j) +
+         ",\"recharge\":" + jnum(c.recharge) +
+         ",\"to_well\":[" + jnum(c.to_well[0]) + "," + jnum(c.to_well[1]) + "],"
+         "\"to_wells\":[" + jnum(c.to_well[0]) + "," + jnum(c.to_well[1]) + "],"
+         "\"pumped\":[" + jnum(c.to_well[0]) + "," + jnum(c.to_well[1]) + "],"
+         "\"via_other\":[" + jnum(c.via_other[0]) + "," + jnum(c.via_other[1]) + "],"
+         "\"via_other_well\":[" + jnum(c.via_other[0]) + "," + jnum(c.via_other[1]) + "],"
+         "\"wells\":[{\"index\":0,\"pumped\":" + jnum(c.to_well[0]) +
+         ",\"via_other_well\":" + jnum(c.via_other[0]) + "},{\"index\":1,\"pumped\":" +
+         jnum(c.to_well[1]) + ",\"via_other_well\":" + jnum(c.via_other[1]) + "}]}";
+    return s;
+  };
+
+  b += "\"groups\":[";
+  for (size_t gi = 0; gi < res.groups.size(); ++gi) {
+    if (gi) b += ",";
+    const RechargeGroupResult &g = res.groups[gi];
+    b += "{\"index\":" + std::to_string(gi) +
+         ",\"actual_flows\":[" + jnum(g.flow[0]) + "," + jnum(g.flow[1]) + "],"
+         "\"flows\":[" + jnum(g.flow[0]) + "," + jnum(g.flow[1]) + "],"
+         "\"all_zero\":" + std::string(g.all_zero ? "true" : "false") + ",";
+    b += "\"cells\":[";
+    for (size_t ci = 0; ci < g.cells.size(); ++ci) {
+      if (ci) b += ",";
+      b += cell_json(g.cells[ci]);
+    }
+    b += "],";
+    b += "\"wall_summary\":{";
+    for (int w = 0; w < kWallCount; ++w) {
+      if (w) b += ",";
+      const auto &s = g.wall_summary[w];
+      b += jstr(wall_name(w)) + ":{\"recharge\":" + jnum(s[0]) +
+           ",\"to_well\":[" + jnum(s[1]) + "," + jnum(s[2]) + "],"
+           "\"via_other\":[" + jnum(s[3]) + "," + jnum(s[4]) + "]}";
+    }
+    b += "},\"total_recharge\":" + jnum(g.total_recharge) +
+         ",\"total_pumped\":" + jnum(g.total_pumped) + "}";
+  }
+  b += "],\"results\":[";
+  for (size_t gi = 0; gi < res.groups.size(); ++gi) {
+    if (gi) b += ",";
+    // results 与 groups 同构（别名），复用上面的组序列化
+    const RechargeGroupResult &g = res.groups[gi];
+    std::string one;
+    one += "{\"index\":" + std::to_string(gi) +
+           ",\"actual_flows\":[" + jnum(g.flow[0]) + "," + jnum(g.flow[1]) + "],\"cells\":[";
+    for (size_t ci = 0; ci < g.cells.size(); ++ci) {
+      if (ci) one += ",";
+      one += cell_json(g.cells[ci]);
+    }
+    one += "]}";
+    b += one;
+  }
+  b += "]}";
+  (void)req;
+  return b;
+}
+
 } // namespace
+
+JsonReply recharge_json_reply(const std::string &request_json) {
+  jsonmin::Value root;
+  std::string parse_err;
+  if (!jsonmin::parse(request_json, root, parse_err))
+    return {1, error_body(ErrorCode::InvalidJson, "请求 JSON 解析失败：" + parse_err)};
+
+  Request req;
+  ErrorCode ec = ErrorCode::Ok;
+  std::string msg;
+  if (!parse_request(root, req, ec, msg)) return {1, error_body(ec, msg)};
+
+  const jsonmin::Value *r = &root;
+  if (root.type == jsonmin::Value::Object &&
+      find_key(&root, {"n", "grid_cells", "cells_per_side", "wells", "well_centers",
+                       "groups", "pump_groups"}) == nullptr) {
+    const jsonmin::Value *wrap = find_key(&root, {"request", "payload", "body", "input"});
+    if (wrap && wrap->type == jsonmin::Value::Object) r = wrap;
+  }
+  RechargeSelection sel;
+  if (!parse_selection(r, sel, ec, msg)) return {1, error_body(ec, msg)};
+
+  RechargeResult res;
+  Error err;
+  if (!solve_recharge(req, sel, res, err)) {
+    const int status = (err.code == ErrorCode::Internal) ? 2 : 1;
+    return {status, error_body(err.code, err.message)};
+  }
+  return {0, recharge_body(req, sel, res)};
+}
+
+std::string recharge_json(const std::string &request_json) {
+  return recharge_json_reply(request_json).body;
+}
 
 JsonReply solve_json_reply(const std::string &request_json) {
   jsonmin::Value root;

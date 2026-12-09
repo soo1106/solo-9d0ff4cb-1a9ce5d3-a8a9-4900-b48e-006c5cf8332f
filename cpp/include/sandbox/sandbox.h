@@ -39,6 +39,7 @@ enum class ErrorCode {
   InvalidGroups = 16,     // 泵设定组数不在 1..32
   InvalidTarget = 17,     // 目标流量不在 0..5
   InvalidStopHead = 18,   // 停泵水头不在 0..1
+  InvalidSelection = 19,  // 补水去向查询的墙面/格号选择非法
   Internal = 99           // 数值求解内部错误
 };
 
@@ -107,6 +108,63 @@ struct JsonReply {
   std::string body;
 };
 JsonReply solve_json_reply(const std::string &request_json);
+
+// ============================================================================
+// 补水去向（recharge destination）：逐墙面格给出补水如何分配到两口井，
+// 以及各井抽出量中“先经另一口井回到砂体”的部分。
+//
+// 模型约定（与 /solve 同一套离散面通量）：
+//   - 砂格与井内各自充分混合：进入节点的水按各出流边的流量比例分流；
+//   - 停抽井仍可有水进出（净抽量为 0，进入的水全部从井周界面返回砂体）；
+//   - 墙面每段网格面（同一角格的两个墙面分别计量）是一个补水来源；
+//   - 每格两井分配量之和严格等于该段补水量；四壁汇总复原 /solve 各井实抽量。
+// ============================================================================
+
+// 墙面编号：0=西 x=0、1=东 x=1、2=南 y=0、3=北 y=1
+inline constexpr int kWallCount = 4;
+
+// 查询选择：wall<0（或 all_walls=true）表示四壁所有格；否则查询指定墙面
+struct RechargeSelection {
+  bool all_walls = true;          // true：四壁所有格（4N 段，角格两墙各计一次）
+  std::array<bool, kWallCount> wall_enabled{true, true, true, true};
+  std::vector<int> cells;         // 沿墙格号（0..N-1）；空表示该墙全取
+};
+
+// 单段墙面补水的去向
+struct RechargeCell {
+  int wall = 0;                   // 0/1/2/3 = 西/东/南/北
+  int cell = 0;                   // 沿墙格号 j 或 i（0..N-1）
+  int i = 0;                      // 该墙面相邻砂格的网格坐标 (i,j)
+  int j = 0;
+  double recharge = 0.0;          // 该段墙面补水量（正=由墙外流入）
+  std::array<double, kWellCount> to_well{0.0, 0.0};   // 分配到两井的量
+  std::array<double, kWellCount> via_other{0.0, 0.0}; // 各井抽出量中先经另一口井回流的部分
+};
+
+struct RechargeGroupResult {
+  std::array<double, kWellCount> flow{0.0, 0.0};      // 两井实抽量（与 /solve 一致）
+  std::vector<RechargeCell> cells;                    // 逐墙面格结果
+  // 四壁汇总（顺序 西/东/南/北）：每壁 {补水量, 到井0, 到井1, 井0经井1, 井1经井0}
+  std::array<std::array<double, 5>, kWallCount> wall_summary{};
+  double total_recharge = 0.0;
+  double total_pumped = 0.0;
+  bool all_zero = false;          // 两井实抽量均为零（各项返回零）
+};
+
+struct RechargeResult {
+  int n = 0;
+  double dx = 0.0;
+  std::vector<RechargeGroupResult> groups;
+};
+
+// 计算补水去向。请求（井位、网格、泵组）校验规则与 solve 完全相同；
+// selection 非法（墙面号越界、格号越界）时返回 false 且 code=InvalidSelection。
+bool solve_recharge(const Request &request, const RechargeSelection &selection,
+                    RechargeResult &result, Error &error);
+
+// 补水去向 JSON 便捷接口（请求与 /solve 同格式，另可带 wall/walls/cells/all_walls 选择）。
+std::string recharge_json(const std::string &request_json);
+JsonReply recharge_json_reply(const std::string &request_json);
 
 } // namespace sandbox
 

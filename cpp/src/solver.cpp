@@ -16,6 +16,7 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstdio>
 #include <string>
 #include <vector>
@@ -120,6 +121,8 @@ struct Model {
   std::array<std::array<int, 2>, kWellCount> center_grid{};
   std::array<std::array<int, 4>, kWellCount> block{}; // i0,i1,j0,j1
   std::vector<int> id;                                // n*n，井单元为 -1
+  std::vector<int> cell_i;                            // 砂体 id -> 网格 i
+  std::vector<int> cell_j;                            // 砂体 id -> 网格 j
   int M = 0;
   std::vector<double> h0;                             // H=0 基准场
   std::array<std::vector<double>, kWellCount> hW;     // 单位井头基场
@@ -241,6 +244,16 @@ bool build_model(const Request &req, Model &m, Error &err) {
     for (int i = 0; i < req.n; ++i)
       if (!is_well[static_cast<size_t>(j) * req.n + i])
         m.id[static_cast<size_t>(j) * req.n + i] = m.M++;
+  m.cell_i.resize(m.M);
+  m.cell_j.resize(m.M);
+  for (int j = 0; j < req.n; ++j)
+    for (int i = 0; i < req.n; ++i) {
+      const int r = m.id[static_cast<size_t>(j) * req.n + i];
+      if (r >= 0) {
+        m.cell_i[r] = i;
+        m.cell_j[r] = j;
+      }
+    }
 
   // 井周界面：每段网格面记录相邻砂单元 id（面导纳系数 2 在组装/积分时使用）
   for (int k = 0; k < kWellCount; ++k) {
@@ -372,8 +385,10 @@ struct Candidate {
   std::array<double, kWellCount> q{0.0, 0.0};
 };
 
-// 9 模式枚举求互补控制的自洽解，按固定优先级返回第一个可行候选
-bool solve_group(const Model &m, const GroupInput &grp, GroupResult &out) {
+// 9 模式枚举求互补控制的自洽解，按固定优先级返回第一个可行候选。
+// 详细版额外返回两井水头 H、井周直接积分实抽量 q_direct 与重构砂体水头场 head。
+bool solve_group_detail(const Model &m, const GroupInput &grp, GroupResult &out,
+                        double H[2], double q_direct[2], std::vector<double> &head) {
   const double T[2] = {grp.target[0], grp.target[1]};
   const double D[2] = {1.0 - grp.stop_head[0], 1.0 - grp.stop_head[1]}; // 允许降深阈值
 
@@ -428,26 +443,27 @@ bool solve_group(const Model &m, const GroupInput &grp, GroupResult &out) {
 
   if (!found) return false;
 
-  const double H[2] = {1.0 - chosen.d[0], 1.0 - chosen.d[1]};
-  auto head_at = [&](int r) {
-    return m.h0[r] + H[0] * m.hW[0][r] + H[1] * m.hW[1][r];
-  };
+  H[0] = 1.0 - chosen.d[0];
+  H[1] = 1.0 - chosen.d[1];
+  head.assign(m.M, 0.0);
+  for (int r = 0; r < m.M; ++r)
+    head[r] = m.h0[r] + H[0] * m.hW[0][r] + H[1] * m.hW[1][r];
 
   // 四壁补水量（正=由墙外流入砂箱），顺序 西/东/南/北
   double wall[4] = {0.0, 0.0, 0.0, 0.0};
   for (int j = 0; j < m.n; ++j) {
-    wall[0] += 2.0 * (kWallHead - head_at(m.id[static_cast<size_t>(j) * m.n + 0]));
-    wall[1] += 2.0 * (kWallHead - head_at(m.id[static_cast<size_t>(j) * m.n + (m.n - 1)]));
+    wall[0] += 2.0 * (kWallHead - head[m.id[static_cast<size_t>(j) * m.n + 0]]);
+    wall[1] += 2.0 * (kWallHead - head[m.id[static_cast<size_t>(j) * m.n + (m.n - 1)]]);
   }
   for (int i = 0; i < m.n; ++i) {
-    wall[2] += 2.0 * (kWallHead - head_at(m.id[0 * m.n + i]));
-    wall[3] += 2.0 * (kWallHead - head_at(m.id[static_cast<size_t>(m.n - 1) * m.n + i]));
+    wall[2] += 2.0 * (kWallHead - head[m.id[0 * m.n + i]]);
+    wall[3] += 2.0 * (kWallHead - head[m.id[static_cast<size_t>(m.n - 1) * m.n + i]]);
   }
 
   // 井实抽量：由重构场在井周界面直接积分（与四壁同一套面通量，保证守恒）
-  double q_direct[2] = {0.0, 0.0};
+  q_direct[0] = q_direct[1] = 0.0;
   for (int k = 0; k < 2; ++k)
-    for (int r : m.faces[k]) q_direct[k] += 2.0 * (head_at(r) - H[k]);
+    for (int r : m.faces[k]) q_direct[k] += 2.0 * (head[r] - H[k]);
 
   for (int k = 0; k < 2; ++k) {
     if (std::fabs(q_direct[k]) < 1e-10) q_direct[k] = 0.0;
@@ -459,6 +475,423 @@ bool solve_group(const Model &m, const GroupInput &grp, GroupResult &out) {
   out.total_recharge = wall[0] + wall[1] + wall[2] + wall[3];
   out.total_pumped = q_direct[0] + q_direct[1];
   out.balance_error = out.total_recharge - out.total_pumped;
+  return true;
+}
+
+bool solve_group(const Model &m, const GroupInput &grp, GroupResult &out) {
+  double H[2], q_direct[2];
+  std::vector<double> head;
+  return solve_group_detail(m, grp, out, H, q_direct, head);
+}
+
+// ----------------------------------------------------------------------------
+// 补水去向追踪：以离散面通量构造有向流动网络（砂格、井内充分混合；泵为吸收态），
+// 求解捕获概率线性系统。
+// ----------------------------------------------------------------------------
+
+// 重启动 GMRES（restart=60）：BiCGStab 的回退求解器，对近奇异 M-矩阵稳健。
+// 近奇异的 M-矩阵稳健；只需矩阵-向量乘。
+bool gmres_solve(const SparseMatrix &A, const std::vector<double> &b,
+               std::vector<double> &x, double tol = 1e-12, int max_iter = 20000) {
+  const int mm = A.n;
+  constexpr int kRestart = 60;
+  x.assign(mm, 0.0);
+  double b_norm2 = 0.0;
+  for (double vv : b) b_norm2 += vv * vv;
+  const double b_norm = std::sqrt(b_norm2);
+  const double threshold = tol * std::max(1.0, b_norm);
+
+  std::vector<std::vector<double>> V(kRestart + 1, std::vector<double>(mm));
+  std::vector<std::vector<double>> H(kRestart + 1, std::vector<double>(kRestart, 0.0));
+  std::vector<double> cs(kRestart), sn(kRestart), e1(kRestart + 1), y(kRestart + 1), Ax(mm);
+  auto dot = [&](const std::vector<double> &u, const std::vector<double> &v) {
+    double s = 0.0;
+    for (int i = 0; i < mm; ++i) s += u[i] * v[i];
+    return s;
+  };
+
+  for (int outer = 0; outer < max_iter; outer += kRestart) {
+    for (int i = 0; i < mm; ++i) Ax[i] = A.matvec(i, x);
+    for (int i = 0; i < mm; ++i) V[0][i] = b[i] - Ax[i];
+    double r_norm = std::sqrt(dot(V[0], V[0]));
+    if (r_norm <= threshold) return true;
+    for (int i = 0; i < mm; ++i) V[0][i] /= r_norm;
+    for (auto &a : e1) a = 0.0;
+    e1[0] = r_norm;
+    int k = 0;
+    for (; k < kRestart; ++k) {
+      for (int i = 0; i < mm; ++i) Ax[i] = A.matvec(i, V[k]); // w = A v_k
+      for (int i = 0; i <= k; ++i) {
+        H[i][k] = dot(Ax, V[i]);
+        for (int j = 0; j < mm; ++j) Ax[j] -= H[i][k] * V[i][j];
+      }
+      H[k + 1][k] = std::sqrt(dot(Ax, Ax));
+      if (H[k + 1][k] > 1e-300)
+        for (int i = 0; i < mm; ++i) V[k + 1][i] = Ax[i] / H[k + 1][k];
+      // 应用此前的 Givens 旋转
+      for (int i = 0; i < k; ++i) {
+        const double t = cs[i] * H[i][k] + sn[i] * H[i + 1][k];
+        H[i + 1][k] = -sn[i] * H[i][k] + cs[i] * H[i + 1][k];
+        H[i][k] = t;
+      }
+      const double denom = std::hypot(H[k][k], H[k + 1][k]);
+      cs[k] = (denom > 1e-300) ? H[k][k] / denom : 1.0;
+      sn[k] = (denom > 1e-300) ? H[k + 1][k] / denom : 0.0;
+      H[k][k] = cs[k] * H[k][k] + sn[k] * H[k + 1][k];
+      H[k + 1][k] = 0.0;
+      const double et = -sn[k] * e1[k];
+      e1[k] = cs[k] * e1[k];
+      e1[k + 1] = et;
+      if (std::fabs(e1[k + 1]) <= threshold) { ++k; break; }
+    }
+    // 回代解上三角 R y = g
+    for (int i = k - 1; i >= 0; --i) {
+      double s = e1[i];
+      for (int j = i + 1; j < k; ++j) s -= H[i][j] * y[j];
+      y[i] = s / (std::fabs(H[i][i]) > 1e-300 ? H[i][i] : 1e-300);
+    }
+    for (int j = 0; j < k; ++j)
+      for (int i = 0; i < mm; ++i) x[i] += y[j] * V[j][i];
+    for (int i = 0; i < mm; ++i) Ax[i] = A.matvec(i, x);
+    double e2 = 0.0;
+    for (int i = 0; i < mm; ++i) { const double ri = b[i] - Ax[i]; e2 += ri * ri; }
+    if (std::sqrt(e2) <= threshold) return true;
+  }
+  return false;
+}
+
+// BiCGStab 解一般非对称线性系统（行对角元须非零）；失败回退高斯-赛德尔。
+bool bicgstab_solve(const SparseMatrix &A, const std::vector<double> &b,
+                    std::vector<double> &x, double tol = 1e-12, int max_iter = 20000) {
+  const int mm = A.n;
+  x.assign(mm, 0.0);
+  std::vector<double> r = b, r_hat = b, p(mm), v(mm), s(mm), t(mm), y(mm), z(mm);
+  double b_norm2 = 0.0;
+  for (double vv : b) b_norm2 += vv * vv;
+  const double threshold = tol * std::max(1.0, std::sqrt(b_norm2));
+  auto residual_norm = [&]() {
+    double e = 0.0;
+    for (double vv : r) e += vv * vv;
+    return std::sqrt(e);
+  };
+  if (residual_norm() <= threshold) return true;
+  // 零对角（被抹掉泵吸收的井节点）用 1 兜底，避免预条件除零
+  auto precon = [&](int i) { return std::fabs(A.diag[i]) > 1e-300 ? A.diag[i] : 1.0; };
+  double rho_prev = 1.0, alpha = 1.0, omega = 1.0;
+  for (int it = 0; it < max_iter; ++it) {
+    double rho = 0.0;
+    for (int i = 0; i < mm; ++i) rho += r_hat[i] * r[i];
+    if (std::fabs(rho) < 1e-30) break; // BiCGStab 崩溃，交由回退求解器
+    double beta = (rho / rho_prev) * (alpha / omega);
+    for (int i = 0; i < mm; ++i) p[i] = r[i] + beta * (p[i] - omega * v[i]);
+    for (int i = 0; i < mm; ++i) y[i] = p[i] / precon(i); // 对角（Jacobi）预条件
+    for (int i = 0; i < mm; ++i) v[i] = A.matvec(i, y);
+    double rhat_v = 0.0;
+    for (int i = 0; i < mm; ++i) rhat_v += r_hat[i] * v[i];
+    if (std::fabs(rhat_v) < 1e-30) break;
+    alpha = rho / rhat_v;
+    for (int i = 0; i < mm; ++i) s[i] = r[i] - alpha * v[i];
+    double s_norm = 0.0;
+    for (double vv : s) s_norm += vv * vv;
+    if (std::sqrt(s_norm) <= threshold) {
+      for (int i = 0; i < mm; ++i) x[i] += alpha * y[i];
+      return true;
+    }
+    for (int i = 0; i < mm; ++i) z[i] = s[i] / precon(i);
+    for (int i = 0; i < mm; ++i) t[i] = A.matvec(i, z);
+    double tt = 0.0, ts = 0.0;
+    for (int i = 0; i < mm; ++i) {
+      tt += t[i] * t[i];
+      ts += t[i] * s[i];
+    }
+    if (tt < 1e-30) break;
+    omega = ts / tt;
+    for (int i = 0; i < mm; ++i) x[i] += alpha * y[i] + omega * z[i];
+    for (int i = 0; i < mm; ++i) r[i] = s[i] - omega * t[i];
+    if (residual_norm() <= threshold) return true;
+    if (std::fabs(omega) < 1e-30) break;
+    rho_prev = rho;
+  }
+  // 回退：高斯-赛德尔迭代（对角占优 M-矩阵，保证收敛）；零对角行直接取 -非对角项
+  r = b;
+  x.assign(mm, 0.0);
+  for (int it = 0; it < 200000; ++it) {
+    for (int i = 0; i < mm; ++i) {
+      double sigma = 0.0;
+      for (int k = A.row_ptr[i]; k < A.row_ptr[i + 1]; ++k) {
+        const int c = A.col_idx[k];
+        if (c != i) sigma += A.values[k] * x[c];
+      }
+      x[i] = (std::fabs(A.diag[i]) > 1e-300) ? (b[i] - sigma) / A.diag[i] : -sigma;
+    }
+    double e2 = 0.0;
+    for (int i = 0; i < mm; ++i) {
+      const double ri = b[i] - A.matvec(i, x);
+      e2 += ri * ri;
+    }
+    if (std::sqrt(e2) <= threshold) return true;
+  }
+  return false;
+}
+
+// 追踪系统统一求解：先 BiCGStab（对 (I-P) 类 M-矩阵收敛快），失败再重启动 GMRES。
+bool trace_solve(const SparseMatrix &A, const std::vector<double> &b,
+                 std::vector<double> &x) {
+  if (bicgstab_solve(A, b, x)) return true;
+  return gmres_solve(A, b, x);
+}
+
+struct FlowNetwork {
+  // 增强系统尺寸：0..M-1 砂格，M、M+1 为两口井节点
+  int dim = 0;
+  SparseMatrix A;                 // (I - P)，停滞节点行为单位行
+  std::vector<double> through;    // 各节点总出流量 F_i（井节点为 IN_k）
+};
+
+// 由重构场构造有向流动网络（同一套面通量：砂-砂 T=1，砂-井/外墙 T=2）。
+bool build_network(const Model &m, const double H[2], const std::vector<double> &head,
+                   FlowNetwork &net) {
+  const int n = m.n;
+  const int M = m.M;
+  net.dim = M + 2;
+  net.through.assign(net.dim, 0.0);
+
+  std::vector<Triplet> trips;
+  trips.reserve(static_cast<size_t>(M) * 6 + 16);
+
+  auto gid = [&](int i, int j) { return m.id[static_cast<size_t>(j) * n + i]; };
+
+  // 砂格行：统计出流边（通量 >0 表示自该格流出），汇入 through[r]
+  for (int j = 0; j < n; ++j) {
+    for (int i = 0; i < n; ++i) {
+      const int r = gid(i, j);
+      if (r < 0) continue;
+      std::vector<Triplet> row_edges; // 本行出流边（col, 原始通量）
+      double fr = 0.0;
+      auto add_sand_edge = [&](int q, double f) {
+        if (f > 0.0) {
+          row_edges.push_back({r, q, f});
+          fr += f;
+        }
+      };
+      // 西（外墙或相邻格/井）。外墙只是补水来源（h<=1 时通量恒为入流），
+      // 不是流动网络的出流转移，故不建边。
+      if (i == 0) {
+        // 无出流边
+      } else {
+        const int q = gid(i - 1, j);
+        if (q >= 0) add_sand_edge(q, head[r] - head[q]);
+        else {
+          const int wk = well_at_cell(m, i - 1, j);
+          add_sand_edge(M + wk, 2.0 * (head[r] - H[wk]));
+        }
+      }
+      // 东
+      if (i == n - 1) {
+        // 外墙：无出流边
+      } else {
+        const int q = gid(i + 1, j);
+        if (q >= 0) add_sand_edge(q, head[r] - head[q]);
+        else {
+          const int wk = well_at_cell(m, i + 1, j);
+          add_sand_edge(M + wk, 2.0 * (head[r] - H[wk]));
+        }
+      }
+      // 南
+      if (j == 0) {
+        // 外墙：无出流边
+      } else {
+        const int q = gid(i, j - 1);
+        if (q >= 0) add_sand_edge(q, head[r] - head[q]);
+        else {
+          const int wk = well_at_cell(m, i, j - 1);
+          add_sand_edge(M + wk, 2.0 * (head[r] - H[wk]));
+        }
+      }
+      // 北
+      if (j == n - 1) {
+        // 外墙：无出流边
+      } else {
+        const int q = gid(i, j + 1);
+        if (q >= 0) add_sand_edge(q, head[r] - head[q]);
+        else {
+          const int wk = well_at_cell(m, i, j + 1);
+          add_sand_edge(M + wk, 2.0 * (head[r] - H[wk]));
+        }
+      }
+      net.through[r] = fr;
+      if (fr > 0.0) {
+        for (const auto &e : row_edges) trips.push_back({r, e.col, -e.value / fr});
+      }
+      trips.push_back({r, r, 1.0}); // 对角；停滞节点为单位行（解取 RHS=0）
+    }
+  }
+
+  // 井节点行：IN_k = 井周界面入流之和；出流 = 抽走 Q_k + 回流砂体
+  for (int k = 0; k < kWellCount; ++k) {
+    double in_k = 0.0;
+    for (int r : m.faces[k]) {
+      const double f = 2.0 * (head[r] - H[k]); // 入井为正
+      if (f > 0.0) in_k += f;
+    }
+    const int wnode = M + k;
+    net.through[wnode] = in_k;
+    if (in_k > 0.0) {
+      // 回流边（井 -> 砂格），通量 = 界面上自井向砂的流量
+      for (int r : m.faces[k]) {
+        const double f = 2.0 * (head[r] - H[k]);
+        if (f < 0.0) trips.push_back({wnode, r, -((-f) / in_k)});
+      }
+    }
+    trips.push_back({wnode, wnode, 1.0}); // 对角；无入水时为单位行
+  }
+
+  net.A = build_csr(net.dim, std::move(trips));
+  return true;
+}
+
+// 单组补水去向：返回逐墙面格结果（仅含被选择的墙面格）。
+bool recharge_group(const Model &m, const GroupInput &grp,
+                    const RechargeSelection &sel, RechargeGroupResult &out, Error &err) {
+  GroupResult gr;
+  double H[2], q_direct[2];
+  std::vector<double> head;
+  if (!solve_group_detail(m, grp, gr, H, q_direct, head)) {
+    err.code = ErrorCode::Internal;
+    err.message = "泵设定未找到自洽运行状态";
+    return false;
+  }
+  out.flow[0] = q_direct[0];
+  out.flow[1] = q_direct[1];
+  out.all_zero = (std::fabs(q_direct[0]) < 1e-10 && std::fabs(q_direct[1]) < 1e-10);
+  for (auto &row : out.wall_summary) row.fill(0.0);
+
+  // 收集被选择的墙面段（墙, 沿墙号），角格两墙分别成段
+  struct Seg {
+    int wall, cell, i, j;
+  };
+  std::vector<Seg> segs;
+  const bool all = sel.all_walls;
+  auto seg_coord = [&](int w, int c, int &ci, int &cj) {
+    if (w == 0) { ci = 0; cj = c; }       // 西墙 x=0，沿墙号即 j
+    else if (w == 1) { ci = m.n - 1; cj = c; } // 东墙 x=1
+    else if (w == 2) { ci = c; cj = 0; }  // 南墙 y=0，沿墙号即 i
+    else { ci = c; cj = m.n - 1; }        // 北墙 y=1
+  };
+  for (int w = 0; w < kWallCount; ++w) {
+    if (!all && !sel.wall_enabled[w]) continue;
+    if (!sel.cells.empty()) {
+      for (int c : sel.cells) {
+        int ci, cj;
+        seg_coord(w, c, ci, cj);
+        segs.push_back({w, c, ci, cj});
+      }
+    } else {
+      for (int c = 0; c < m.n; ++c) {
+        int ci, cj;
+        seg_coord(w, c, ci, cj);
+        segs.push_back({w, c, ci, cj});
+      }
+    }
+  }
+
+  out.cells.clear();
+  out.cells.reserve(segs.size());
+  if (out.all_zero) {
+    for (const Seg &s : segs)
+      out.cells.push_back(RechargeCell{s.wall, s.cell, s.i, s.j, 0.0, {0.0, 0.0}, {0.0, 0.0}});
+    return true;
+  }
+
+  FlowNetwork net;
+  if (!build_network(m, H, head, net)) {
+    err.code = ErrorCode::Internal;
+    err.message = "补水去向流动网络组装失败";
+    return false;
+  }
+  const int M = m.M, dim = net.dim;
+
+  auto well_rhs = [&](int k) {
+    return net.through[M + k] > 0.0 ? q_direct[k] / net.through[M + k] : 0.0;
+  };
+  // “直抽”矩阵变体：把被排除井变成吸收陷阱（节点行改为单位行、对应 RHS 置 0），
+  // 其余所有行（含砂格指向该井的边、该井回流指向砂格的边）保持不变。物理含义：
+  // 到达被排除井的包不计入目标井的“直抽”（在该节点取值 0）；由该井回流放出的包
+  // 仍在网络中继续传播。单位行保证系统始终非奇异。
+  auto direct_matrix = [&](const SparseMatrix &base, int excluded_well) {
+    SparseMatrix B = base;
+    const int node = M + excluded_well;
+    for (int k = B.row_ptr[node]; k < B.row_ptr[node + 1]; ++k) {
+      B.values[k] = (B.col_idx[k] == node) ? 1.0 : 0.0;
+    }
+    B.diag[node] = 1.0;
+    return B;
+  };
+
+  // 系统 1（捕获）：x0 = 最终被井 0 捕获的概率（两井泵吸收边均保留）。
+  std::vector<double> rhs_x0(dim, 0.0), x0;
+  rhs_x0[M] = well_rhs(0);
+  if (!trace_solve(net.A, rhs_x0, x0)) {
+    err.code = ErrorCode::Internal;
+    err.message = "捕获概率线性系统求解未收敛";
+    return false;
+  }
+  // 系统 2（井 0 直抽 b0）：排除井 1（进入井 1 即不计入井 0 直抽），井 0 仍吸收。
+  const SparseMatrix A_dir1 = direct_matrix(net.A, 1);
+  std::vector<double> rhs_b0(dim, 0.0), b0;
+  rhs_b0[M] = well_rhs(0);
+  if (!trace_solve(A_dir1, rhs_b0, b0)) {
+    err.code = ErrorCode::Internal;
+    err.message = "回流追踪线性系统求解未收敛";
+    return false;
+  }
+  // 系统 3（井 1 直抽 b1）：排除井 0（进入井 0 即不计入井 1 直抽），井 1 仍吸收。
+  const SparseMatrix A_dir0 = direct_matrix(net.A, 0);
+  std::vector<double> rhs_b1(dim, 0.0), b1;
+  rhs_b1[M + 1] = well_rhs(1);
+  if (!trace_solve(A_dir0, rhs_b1, b1)) {
+    err.code = ErrorCode::Internal;
+    err.message = "回流追踪线性系统求解未收敛";
+    return false;
+  }
+
+  double total_recharge = 0.0;
+  for (const Seg &s : segs) {
+    const int r = m.id[static_cast<size_t>(s.j) * m.n + s.i];
+    const double recharge = 2.0 * (kWallHead - head[r]); // 该段墙面补水量
+    const double f0 = x0[r];
+    const double f1 = 1.0 - f0;
+    double to0 = recharge * f0;
+    double to1 = recharge * f1;
+    // 经另一口井“回流”后才被抽出的部分 = 抽出量 - 未经该井回流的直抽量。
+    // b0/b1 为不经过另一口井（不被其回流边放出）即到达本井的概率。
+    double via0 = to0 - recharge * b0[r]; // 井 0 抽出量中先经井 1 回流的部分
+    double via1 = to1 - recharge * b1[r]; // 井 1 抽出量中先经井 0 回流的部分
+    // 数值残差清理（物理量非负，且不超过各自抽出量）
+    if (std::fabs(to0) < 1e-12) to0 = 0.0;
+    if (std::fabs(to1) < 1e-12) to1 = 0.0;
+    via0 = std::min(std::max(via0, 0.0), to0);
+    via1 = std::min(std::max(via1, 0.0), to1);
+    RechargeCell cell;
+    cell.wall = s.wall;
+    cell.cell = s.cell;
+    cell.i = s.i;
+    cell.j = s.j;
+    cell.recharge = recharge;
+    cell.to_well = {to0, to1};
+    cell.via_other = {via0, via1};
+    out.cells.push_back(cell);
+
+    auto &summ = out.wall_summary[s.wall];
+    summ[0] += recharge;
+    summ[1] += to0;
+    summ[2] += to1;
+    summ[3] += via0;
+    summ[4] += via1;
+    total_recharge += recharge;
+  }
+  out.total_recharge = total_recharge;
+  out.total_pumped = q_direct[0] + q_direct[1];
   return true;
 }
 
@@ -476,6 +909,7 @@ const char *error_code_name(ErrorCode code) {
     case ErrorCode::InvalidGroups: return "INVALID_GROUPS";
     case ErrorCode::InvalidTarget: return "INVALID_TARGET";
     case ErrorCode::InvalidStopHead: return "INVALID_STOP_HEAD";
+    case ErrorCode::InvalidSelection: return "INVALID_SELECTION";
     case ErrorCode::Internal: return "INTERNAL";
   }
   return "UNKNOWN";
@@ -516,6 +950,41 @@ bool solve(const Request &request, Result &result, Error &error) {
       error.message = "第 " + std::to_string(gi + 1) + " 组泵设定未找到自洽运行状态";
       return false;
     }
+  }
+  return true;
+}
+
+bool solve_recharge(const Request &request, const RechargeSelection &selection,
+                    RechargeResult &result, Error &error) {
+  result = RechargeResult{};
+  Error validation_error;
+  if (!validate_request(request, validation_error)) {
+    error = validation_error;
+    return false;
+  }
+  // 选择校验：墙面号由 wall_enabled 固定 4 项；格号须在 0..N-1
+  for (int c : selection.cells) {
+    if (c < 0 || c >= request.n) {
+      error.code = ErrorCode::InvalidSelection;
+      error.message = "沿墙格号必须在 0.." + std::to_string(request.n - 1) + " 之间，收到 " +
+                      std::to_string(c);
+      return false;
+    }
+  }
+
+  Model model;
+  Error build_error;
+  if (!build_model(request, model, build_error)) {
+    error = build_error;
+    return false;
+  }
+
+  result.n = request.n;
+  result.dx = model.dx;
+  result.groups.resize(request.groups.size());
+  for (size_t gi = 0; gi < request.groups.size(); ++gi) {
+    if (!recharge_group(model, request.groups[gi], selection, result.groups[gi], error))
+      return false;
   }
   return true;
 }

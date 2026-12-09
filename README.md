@@ -3,7 +3,8 @@
 按试验员“单井结果设泵、两井同抽可能达不到设定流量”的场景，实现一个
 **单位方形砂箱双井稳态二维达西渗流**试算服务：输入两井中心、每边格数
 （32 / 64 / 128）与 1～32 组泵设定，逐组返回各井水头、实抽量与四壁各自补水量，
-进出总量差 ≤ 1e-4。
+进出总量差 ≤ 1e-4。另提供 **补水去向 API（`POST /recharge`）**：在同一套面通量上
+逐墙面格给出补水量在两井间的分配，以及各井抽出量中“先经另一口井回到砂体”的部分。
 
 核心求解器是零第三方依赖的 **C++17 库**（`cpp/`，提供 C++ API、`extern "C"` ABI
 与命令行），HTTP 服务（`service/server.py`，仅用 Python 标准库）通过 ctypes
@@ -110,6 +111,9 @@ python3 tests/verify.py          # 端到端验收（CLI + 起 HTTP 服务打接
 # CLI：请求文件或 stdin -> 响应 JSON；退出码 0 成功 / 2 校验错误 / 3 内部错误
 ./build/sandbox-cli examples/example_request.json
 cat examples/example_request.json | ./build/sandbox-cli
+
+# 补水去向（逐墙面格的分流与经另一井回流部分），加 --recharge
+./build/sandbox-cli --recharge examples/example_request.json
 
 # C++ 试验台直接链接静态库：
 make demo && ./build/cpp_demo
@@ -221,6 +225,7 @@ C ABI（供 Python ctypes / 其他语言）见 `cpp/include/sandbox/c_api.h`：
 | `INVALID_GROUPS` | 组数不在 1～32，或组结构非法 |
 | `INVALID_TARGET` | 目标流量不在 [0,5] |
 | `INVALID_STOP_HEAD` | 停泵水头不在 [0,1] |
+| `INVALID_SELECTION` | `/recharge` 的墙面号或沿墙格号越界（仅补水去向接口） |
 | `LIBRARY_NOT_LOADED` / `INTERNAL` | 服务端库加载/求解异常（HTTP 500） |
 
 所有校验在**任何一组求解之前**完成；任一输入非法即整单报错，不返回部分结果。
@@ -239,6 +244,86 @@ curl -s -X POST http://localhost:8000/solve \
 - `GET /` → 接口与 schema 自描述
 - `GET /example` → 官方算例请求 JSON
 
+### `POST /recharge` 补水去向 API
+
+> 路径同样接受任意前缀别名（`/api/recharge`、`/api/v1/recharge` 等）。
+> 请求体与 `/solve` **完全同格式**（同样的 `n` / `wells` / `groups` 与全部字段别名），
+> 另可带可选的查询范围字段。
+
+试验员给墙面补水口布置流量计时，需要知道每段补水流向哪口井、以及各井抽出量中
+有多少是**先经另一口井回到砂体**再被抽出的。本接口在与 `/solve` 同一套离散面通量上，
+按“砂格与井内各自充分混合”的假设计算逐墙面格的分流（有向流动网络 + 捕获概率求解）。
+
+#### 可选查询范围字段
+
+| 字段 | 含义 | 取值 |
+|---|---|---|
+| `walls` / `wall` | 墙面 | 省略=四壁全取；`0..3` 或 `west/east/south/north`（也支持 `W/E/S/N`），可给数组 |
+| `cells` | 沿墙格号 | 省略=该墙全部格；否则为 `0..N-1` 的整数数组，对每个选中墙面各取这些格 |
+| `all_walls` | 是否四壁全取 | 默认 `true`；显式 `false` 时以 `walls` 为准 |
+
+- **同一角格的两个墙面分别计量**：例如角格 `(i=0,j=0)` 在西墙与南墙各产生一条独立记录。
+- 不带任何范围字段时返回四壁共 **4N 段**（N=128 时 512 段）。
+
+#### 响应（节选）
+
+```json
+{
+  "ok": true,
+  "schema": "sandbox-recharge/v1",
+  "n": 128,
+  "selection": {"all_walls": true, "walls": [true, true, true, true], "cells": []},
+  "groups": [
+    {
+      "index": 0,
+      "actual_flows": [0.0, 1.6821047128242],
+      "all_zero": false,
+      "cells": [
+        {
+          "wall": 0, "wall_name": "west", "cell": 0, "i": 0, "j": 0,
+          "recharge": 0.0000407128455290895,
+          "to_well": [0.0, 0.0000407128455290895],
+          "via_other": [0.0, 0.000015279624855987],
+          "wells": [
+            {"index": 0, "pumped": 0.0, "via_other_well": 0.0},
+            {"index": 1, "pumped": 0.0000407128455290895, "via_other_well": 0.000015279624855987}
+          ]
+        }
+      ],
+      "wall_summary": {
+        "west":  {"recharge": 0.3068, "to_well": [0.0, 0.3068], "via_other": [0.0, 0.27898]},
+        "east":  {"recharge": 0.6092, "to_well": [0.0, 0.6092], "via_other": [0.0, 0.0]},
+        "south": {"recharge": 0.3830, "to_well": [0.0, 0.3830], "via_other": [0.0, 0.00618]},
+        "north": {"recharge": 0.3830, "to_well": [0.0, 0.3830], "via_other": [0.0, 0.00618]}
+      },
+      "total_recharge": 1.68210471281567,
+      "total_pumped": 1.6821047128242
+    }
+  ],
+  "results": [ /* 与 groups 同构的别名数组 */ ]
+}
+```
+
+逐格字段含义（`to_well`、`via_other` 均为长度 2、按井 0/井 1 顺序的数组；
+另提供 `to_wells`/`pumped`/`via_other_well` 等同义别名）：
+
+- `recharge`：该段墙面的补水量（正=由墙外流入砂体）。
+- `to_well[k]`：该段补水中最终被第 k 口井抽出的量。**两井分量之和严格等于 `recharge`**。
+- `via_other[k]`：第 k 口井抽出量中，**先经另一口井（进入该井后又被其回流到砂体）**
+  的部分；停抽井仍可有水进出，回流的水继续在砂体中输运。满足 `0 ≤ via_other[k] ≤ to_well[k]`。
+
+#### 守恒与验收
+
+- 逐格 `to_well[0]+to_well[1] == recharge`（绝对误差 ≤ 1e-6，实测 ~1e-15）。
+- 四壁逐格汇总的两井分量分别复原 `/solve` 的两井实抽量（绝对误差 ≤ 1e-6）。
+- 两井实抽量均为零时（`all_zero=true`），逐格各量全部返回 0。
+- 官方 128 格工况：西壁补水中“经井 0 回流后由井 1 抽出”的合计
+  （`wall_summary.west.via_other[1]`）实测 **0.278982**，落在题给区间 0.275～0.283。
+- 同一工况单次四壁全格查询，服务进程峰值常驻内存（VmHWM）实测约 **26 MiB < 64 MiB**。
+- 校验规则、错误码与 HTTP 状态映射同 `/solve`；另增 `INVALID_SELECTION`（墙面号/格号越界，HTTP 400）。
+
+CLI 同样支持：`./build/sandbox-cli --recharge examples/example_request.json`。
+
 ---
 
 ## 5. 供试验台直接调用 C++ 求解库
@@ -249,6 +334,8 @@ curl -s -X POST http://localhost:8000/solve \
 - C ABI：`cpp/include/sandbox/c_api.h`
   - `int sb_solve_json(const char* json, size_t len, char** out)`：JSON 进/出，
     返回 0/1/2，输出字符串用 `sb_free_string` 释放；
+  - `int sb_recharge_json(const char* json, size_t len, char** out)`：补水去向，
+    请求与 `sb_solve_json` 同格式（可带 `walls`/`cells` 选择），约定相同；
   - `int sb_solve(const sb_request*, sb_result*)`：结构化数组接口。
 - 构建产物：`build/libsandbox.so`（含 C ABI）、`build/libsandbox.a`（静态库）、
   `build/sandbox-cli`。HTTP 服务默认按 `SB_LIB` 环境变量 →

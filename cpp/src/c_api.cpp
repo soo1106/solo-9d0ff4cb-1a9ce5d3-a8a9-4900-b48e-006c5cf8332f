@@ -31,6 +31,24 @@ int sb_solve_json(const char *request_json, size_t request_len, char **out_json)
   return reply.status;
 }
 
+int sb_recharge_json(const char *request_json, size_t request_len, char **out_json) {
+  if (out_json == nullptr) return 2;
+  *out_json = nullptr;
+  if (request_json == nullptr && request_len != 0) return 2;
+
+  std::string input;
+  if (request_json != nullptr) input.assign(request_json, request_len);
+
+  sandbox::JsonReply reply = sandbox::recharge_json_reply(input);
+  const std::string &body = reply.body;
+  char *buf = static_cast<char *>(std::malloc(body.size() + 1));
+  if (buf == nullptr) return 2;
+  std::memcpy(buf, body.data(), body.size());
+  buf[body.size()] = '\0';
+  *out_json = buf;
+  return reply.status;
+}
+
 int sb_solve(const sb_request *request, sb_result *out) {
   if (request == nullptr || out == nullptr || request->groups == nullptr ||
       out->groups == nullptr) {

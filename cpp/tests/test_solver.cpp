@@ -205,12 +205,159 @@ static void check_multi_groups_and_zero() {
   }
 }
 
+static void check_recharge() {
+  std::cout << "[case] recharge destination tracking\n";
+
+  // 官方 128 格工况：西壁补水中经井 0 回流后由井 1 抽出的合计落在题给区间
+  {
+    Request req = official_request(128);
+    RechargeSelection sel; // 四壁所有格
+    RechargeResult res;
+    Error err;
+    CHECK(solve_recharge(req, sel, res, err), ("recharge solve: " + err.message).c_str());
+    CHECK(res.groups.size() == 1, "one recharge group");
+    const RechargeGroupResult &g = res.groups[0];
+    CHECK(g.cells.size() == static_cast<size_t>(4 * 128), "4N wall segments (corner twice)");
+    double west_via1 = 0.0, west_rec = 0.0;
+    double sum_to[2] = {0.0, 0.0};
+    for (const RechargeCell &c : g.cells) {
+      CHECK(std::fabs(c.recharge - (c.to_well[0] + c.to_well[1])) <= 1e-9,
+            "per-cell to-well sum == recharge");
+      CHECK(c.via_other[0] >= -1e-12 && c.via_other[1] >= -1e-12, "via non-negative");
+      CHECK(c.via_other[0] <= c.to_well[0] + 1e-12 &&
+                c.via_other[1] <= c.to_well[1] + 1e-12,
+            "via <= pumped amount");
+      sum_to[0] += c.to_well[0];
+      sum_to[1] += c.to_well[1];
+      if (c.wall == 0) {
+        west_via1 += c.via_other[1];
+        west_rec += c.recharge;
+      }
+    }
+    std::printf("  west recharge=%.6f via-well1=%.6f\n", west_rec, west_via1);
+    CHECK(west_via1 >= 0.275 - 1e-9 && west_via1 <= 0.283 + 1e-9,
+          "west via-other in [0.275,0.283], got " + std::to_string(west_via1));
+    // 四壁汇总复原 /solve 各井实抽量
+    Result sr;
+    Error se;
+    CHECK(solve(req, sr, se), "parallel /solve");
+    CHECK(std::fabs(sum_to[0] - sr.groups[0].flow[0]) <= 1e-6 &&
+              std::fabs(sum_to[1] - sr.groups[0].flow[1]) <= 1e-6,
+          "four-wall totals reproduce /solve actual flows");
+    CHECK(std::fabs(g.flow[0] - sr.groups[0].flow[0]) <= 1e-12 &&
+              std::fabs(g.flow[1] - sr.groups[0].flow[1]) <= 1e-12,
+          "recharge flows equal /solve flows");
+  }
+
+  // 两井都足额抽（无回流）：各项 via 必须为 0
+  {
+    Request req;
+    req.n = 64;
+    req.wells[0] = WellInput{0.3, 0.5};
+    req.wells[1] = WellInput{0.7, 0.5};
+    GroupInput grp;
+    grp.target = {2.0, 2.0};
+    grp.stop_head = {0.0, 0.0};
+    req.groups.push_back(grp);
+    RechargeSelection sel;
+    RechargeResult res;
+    Error err;
+    CHECK(solve_recharge(req, sel, res, err), "both-pump recharge");
+    double via[2] = {0.0, 0.0};
+    for (const RechargeCell &c : res.groups[0].cells) {
+      via[0] += c.via_other[0];
+      via[1] += c.via_other[1];
+    }
+    CHECK(std::fabs(via[0]) < 1e-9 && std::fabs(via[1]) < 1e-9,
+          "no return flow when both wells pump");
+  }
+
+  // 两井实抽量均为零：所有项返回零
+  {
+    Request req = official_request(64);
+    req.groups[0].target = {0.0, 0.0};
+    req.groups[0].stop_head = {0.0, 0.0};
+    RechargeSelection sel;
+    RechargeResult res;
+    Error err;
+    CHECK(solve_recharge(req, sel, res, err), "zero-flow recharge");
+    const RechargeGroupResult &g = res.groups[0];
+    CHECK(g.all_zero, "all_zero flag set");
+    for (const RechargeCell &c : g.cells) {
+      CHECK(c.recharge == 0.0 && c.to_well[0] == 0.0 && c.to_well[1] == 0.0 &&
+                c.via_other[0] == 0.0 && c.via_other[1] == 0.0,
+            "all-zero group returns zero per cell");
+    }
+  }
+
+  // 指定墙面与沿墙格号；角格两墙分别计量
+  {
+    Request req = official_request(64);
+    RechargeSelection sel;
+    sel.all_walls = false;
+    sel.wall_enabled = {true, false, false, false}; // 仅西墙
+    sel.cells = {0, 1, 63};
+    RechargeResult res;
+    Error err;
+    CHECK(solve_recharge(req, sel, res, err), "selected recharge");
+    const auto &cells = res.groups[0].cells;
+    CHECK(cells.size() == 3, "three selected cells");
+    for (const RechargeCell &c : cells) {
+      CHECK(c.wall == 0, "all on west wall");
+      CHECK(c.i == 0, "west wall adjacent cell i=0");
+    }
+    // 越界格号整单拒绝
+    RechargeSelection bad;
+    bad.cells = {64};
+    RechargeResult dummy;
+    Error berr;
+    CHECK(!solve_recharge(req, bad, dummy, berr), "out-of-range cell rejected");
+    CHECK(berr.code == ErrorCode::InvalidSelection, "error code InvalidSelection");
+  }
+
+  // 32 组批量 + 全部网格规模均可解且守恒
+  for (int n : {32, 64, 128}) {
+    Request req;
+    req.n = n;
+    req.wells[0] = WellInput{0.35, 0.5};
+    req.wells[1] = WellInput{0.65, 0.5};
+    for (int i = 0; i < 32; ++i) {
+      GroupInput grp;
+      grp.target = {static_cast<double>(i % 5) + 0.3, static_cast<double>((i + 2) % 5) + 0.3};
+      grp.stop_head = {0.05 + 0.02 * (i % 8), 0.1 + 0.03 * (i % 6)};
+      req.groups.push_back(grp);
+    }
+    RechargeSelection sel;
+    RechargeResult res;
+    Error err;
+    CHECK(solve_recharge(req, sel, res, err),
+          ("32-group recharge N=" + std::to_string(n) + ": " + err.message).c_str());
+    if (!res.groups.empty()) {
+      CHECK(res.groups.size() == 32, "32 recharge groups");
+      for (const RechargeGroupResult &g : res.groups) {
+        double s0 = 0.0, s1 = 0.0, rec = 0.0;
+        for (const RechargeCell &c : g.cells) {
+          s0 += c.to_well[0];
+          s1 += c.to_well[1];
+          rec += c.recharge;
+          CHECK(std::fabs(c.recharge - c.to_well[0] - c.to_well[1]) <= 1e-9,
+                "batch per-cell conservation");
+        }
+        CHECK(std::fabs(rec - s0 - s1) <= 1e-9, "batch group conservation");
+        CHECK(std::fabs(s0 - g.flow[0]) <= 1e-6 && std::fabs(s1 - g.flow[1]) <= 1e-6,
+              "batch totals match flows");
+      }
+    }
+  }
+}
+
 int main() {
   check_official_case(128);
   check_official_case(64);
   check_official_case(32);
   check_validation();
   check_multi_groups_and_zero();
+  check_recharge();
   if (g_failures == 0) {
     std::cout << "\nALL C++ TESTS PASSED\n";
     return 0;
